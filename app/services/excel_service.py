@@ -17,6 +17,7 @@ class LHCImportData(BaseModel):
     losses: List[Dict[str, Any]] = []
     hazards: List[Dict[str, Any]] = []
     constraints: List[Dict[str, Any]] = []
+    guidewords: List[Dict[str, Any]] = []
 
 class ExcelParseResult(BaseModel):
     data: LHCImportData
@@ -26,7 +27,7 @@ class ExcelParseResult(BaseModel):
 class ExcelService:
     """Service for parsing LHC Excel files"""
 
-    EXPECTED_SHEETS = ["Losses", "Hazards", "Constraints"]
+    EXPECTED_SHEETS = ["Losses", "Hazards", "Constraints", "Guidewords"]
     REQUIRED_COLUMNS = ["Name"]
 
     @staticmethod
@@ -73,6 +74,11 @@ class ExcelService:
                 elif sheet_name == "Constraints":
                     result = ExcelService._parse_sheet(sheet_data, "Constraints")
                     data.constraints = result["items"]
+                    errors.extend(result["errors"])
+                    warnings.extend(result["warnings"])
+                elif sheet_name == "Guidewords":
+                    result = ExcelService._parse_sheet(sheet_data, "Guidewords")
+                    data.guidewords = result["items"]
                     errors.extend(result["errors"])
                     warnings.extend(result["warnings"])
 
@@ -129,9 +135,9 @@ class ExcelService:
             if not name_value:
                 continue  # Skip empty rows silently
 
-            # Extract description
+            # Guidewords are name-only; ignore description columns for that sheet.
             desc_value = ""
-            if desc_col and pd.notna(row.get(desc_col)):
+            if sheet_type != "Guidewords" and desc_col and pd.notna(row.get(desc_col)):
                 desc_value = str(row.get(desc_col)).strip()
 
             # Validate name length
@@ -139,16 +145,19 @@ class ExcelService:
                 errors.append(f"{sheet_type} row {row_num}: Name too long (max 255 characters)")
                 continue
 
-            # Validate description length
-            if len(desc_value) > 1000:
-                errors.append(f"{sheet_type} row {row_num}: Description too long (max 1000 characters)")
-                continue
-
-            # Create item
-            item = {
-                "name": name_value,
-                "description": desc_value
-            }
+            if sheet_type != "Guidewords":
+                # Validate description length
+                if len(desc_value) > 1000:
+                    errors.append(f"{sheet_type} row {row_num}: Description too long (max 1000 characters)")
+                    continue
+                item = {
+                    "name": name_value,
+                    "description": desc_value
+                }
+            else:
+                item = {
+                    "name": name_value
+                }
             items.append(item)
 
         if not items:
@@ -172,14 +181,24 @@ class ExcelService:
         warnings = []
 
         # Check for duplicates within import
-        for item_type, items in [("Losses", data.losses), ("Hazards", data.hazards), ("Constraints", data.constraints)]:
+        for item_type, items in [
+            ("Losses", data.losses),
+            ("Hazards", data.hazards),
+            ("Constraints", data.constraints),
+            ("Guidewords", data.guidewords),
+        ]:
             names = [item["name"] for item in items]
             duplicates = set([name for name in names if names.count(name) > 1])
             for dup in duplicates:
                 errors.append(f"{item_type}: Duplicate name '{dup}' found in import data")
 
         # Check for conflicts with existing data
-        for item_type, items in [("Losses", data.losses), ("Hazards", data.hazards), ("Constraints", data.constraints)]:
+        for item_type, items in [
+            ("Losses", data.losses),
+            ("Hazards", data.hazards),
+            ("Constraints", data.constraints),
+            ("Guidewords", data.guidewords),
+        ]:
             existing = existing_names.get(item_type.lower() + "s", [])
             for item in items:
                 if item["name"] in existing:

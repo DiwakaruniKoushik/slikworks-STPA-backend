@@ -13,12 +13,14 @@ import logging
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 
+from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from app.auth import verify_supabase_token
 from app.db import get_database
 from app.config import settings
+from app.utils.webhook_helper import trigger_stpa_update_webhook
 
 logger = logging.getLogger(__name__)
 
@@ -59,12 +61,30 @@ def _make_uca_id(controller_id: str, action_id: str, guideword: str) -> str:
     return f"{controller_id}__{action_id}__{gw_slug}"
 
 
-async def _get_analysis_id(db, project_id: str) -> str:
-    """Resolve analysis_id from project_id or raise 404."""
-    analysis = await db.stpa_analyses.find_one({"project_id": project_id})
-    if not analysis:
-        raise HTTPException(status_code=404, detail="STPA analysis not found")
-    return str(analysis["_id"])
+def _guideword_slug(guideword: str) -> str:
+    return guideword.replace(" ", "_").replace("/", "_")
+
+
+def _guideword_from_uca_id(uca_id: str, allowed_guidewords: List[str]) -> str:
+    parts = uca_id.split("__")
+    gw_slug = parts[2] if len(parts) > 2 else ""
+
+    for gw in allowed_guidewords:
+        if _guideword_slug(gw) == gw_slug:
+            return gw
+
+    # Fallback for legacy rows
+    return gw_slug.replace("_", " ").replace("  ", " / ", 1)
+
+
+async def _get_effective_guidewords(db, analysis_id: str) -> List[str]:
+    guidewords: List[str] = []
+    cursor = db.stpa_guidewords.find({"analysis_id": analysis_id}).sort("created_at", 1)
+    async for row in cursor:
+        name = (row.get("name") or "").strip()
+        if name:
+            guidewords.append(name)
+    return guidewords if guidewords else GUIDEWORDS
 
 
 # ============================================================================
@@ -72,9 +92,9 @@ async def _get_analysis_id(db, project_id: str) -> str:
 # ============================================================================
 
 
-@router.get("/analyses/{project_id}/uca")
+@router.get("/analyses/{analysis_id}/uca")
 async def get_uca_matrix(
-    project_id: str,
+    analysis_id: str,
     user: dict = Depends(verify_supabase_token),
 ):
     """
@@ -84,7 +104,13 @@ async def get_uca_matrix(
     Persisted values (context, generated_uca, hazard) are merged in.
     """
     db = await get_database()
-    analysis_id = await _get_analysis_id(db, project_id)
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
+    if not analysis:
+        raise HTTPException(status_code=404, detail="STPA analysis not found")
+    effective_guidewords = await _get_effective_guidewords(db, analysis_id)
 
     # Check architecture / controllers prerequisites
     arch = await db.stpa_architecture.find_one({"analysis_id": analysis_id})
@@ -126,7 +152,7 @@ async def get_uca_matrix(
     rows: List[Dict[str, Any]] = []
     for ctrl in controllers:
         for action in ctrl.get("control_actions", []):
-            for gw in GUIDEWORDS:
+            for gw in effective_guidewords:
                 uca_id = _make_uca_id(
                     ctrl["controller_id"], action["action_id"], gw
                 )
@@ -161,16 +187,21 @@ async def get_uca_matrix(
 # ============================================================================
 
 
-@router.patch("/analyses/{project_id}/uca/{uca_id}")
+@router.patch("/analyses/{analysis_id}/uca/{uca_id}")
 async def update_uca_row(
-    project_id: str,
+    analysis_id: str,
     uca_id: str,
     data: UCAUpdateRequest,
     user: dict = Depends(verify_supabase_token),
 ):
     """Update editable fields for a single UCA row (upsert)."""
     db = await get_database()
-    analysis_id = await _get_analysis_id(db, project_id)
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
+    if not analysis:
+        raise HTTPException(status_code=404, detail="STPA analysis not found")
 
     now = datetime.now(timezone.utc)
 
@@ -200,11 +231,19 @@ async def update_uca_row(
             "$setOnInsert": {
                 "analysis_id": analysis_id,
                 "uca_id": uca_id,
+                "guideword": _guideword_from_uca_id(uca_id, await _get_effective_guidewords(db, analysis_id)),
                 "created_by": user["email"],
                 "created_at": now,
             },
         },
         upsert=True,
+    )
+
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="uca",
+        analysis_id=analysis_id,
     )
 
     return {
@@ -291,9 +330,9 @@ def _call_claude(prompt: str) -> Dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"AI analysis failed: {str(e)}")
 
 
-@router.post("/analyses/{project_id}/uca/analyze")
+@router.post("/analyses/{analysis_id}/uca/analyze")
 async def analyze_uca(
-    project_id: str,
+    analysis_id: str,
     user: dict = Depends(verify_supabase_token),
 ):
     """
@@ -306,7 +345,12 @@ async def analyze_uca(
     4. Persist results and return updated rows.
     """
     db = await get_database()
-    analysis_id = await _get_analysis_id(db, project_id)
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
+    if not analysis:
+        raise HTTPException(status_code=404, detail="STPA analysis not found")
 
     # 1. Get all persisted UCA rows with context
     all_rows_cursor = db.stpa_uca_rows.find({"analysis_id": analysis_id})
@@ -316,6 +360,8 @@ async def analyze_uca(
         generated = doc.get("generated_uca", "").strip()
         if context and not generated:
             candidate_rows.append(doc)
+    effective_guidewords = await _get_effective_guidewords(db, analysis_id)
+
 
     if not candidate_rows:
         raise HTTPException(
@@ -339,8 +385,7 @@ async def analyze_uca(
         parts = uca_id.split("__")
         controller_id = parts[0] if len(parts) > 0 else ""
         action_id = parts[1] if len(parts) > 1 else ""
-        gw_slug = parts[2] if len(parts) > 2 else ""
-        guideword = gw_slug.replace("_", " ").replace("  ", " / ", 1)
+        guideword = doc.get("guideword") or _guideword_from_uca_id(uca_id, effective_guidewords)
 
         rows_payload.append({
             "uca_id": uca_id,
@@ -439,6 +484,13 @@ async def analyze_uca(
             "mapped_hazard_id": hazard_id,
             "mapped_hazard_name": hazard_name,
         })
+
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="uca",
+        analysis_id=analysis_id,
+    )
 
     return {
         "success": True,

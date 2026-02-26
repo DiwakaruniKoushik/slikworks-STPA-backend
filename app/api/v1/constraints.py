@@ -9,9 +9,11 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from typing import Optional, List
+from bson import ObjectId
 
 from app.auth import verify_supabase_token
 from app.db import get_database
+from app.utils.webhook_helper import trigger_stpa_update_webhook
 
 router = APIRouter()
 
@@ -36,19 +38,20 @@ class UpdateConstraintRequest(BaseModel):
 # ENDPOINTS
 # ============================================================================
 
-@router.get("/analyses/{project_id}/constraints")
+@router.get("/analyses/{analysis_id}/constraints")
 async def list_constraints(
-    project_id: str,
+    analysis_id: str,
     user: dict = Depends(verify_supabase_token),
 ):
     """List all constraints for a project's STPA analysis with linked hazard details."""
     db = await get_database()
 
-    analysis = await db.stpa_analyses.find_one({"project_id": project_id})
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
     if not analysis:
         raise HTTPException(status_code=404, detail="STPA analysis not found")
-
-    analysis_id = str(analysis["_id"])
 
     # Get all hazards for populating linked hazard names
     hazards_map = {}
@@ -86,20 +89,21 @@ async def list_constraints(
     return {"constraints": constraints, "total": len(constraints)}
 
 
-@router.post("/analyses/{project_id}/constraints", status_code=201)
+@router.post("/analyses/{analysis_id}/constraints", status_code=201)
 async def create_constraint(
-    project_id: str,
+    analysis_id: str,
     data: CreateConstraintRequest,
     user: dict = Depends(verify_supabase_token),
 ):
     """Create a new constraint."""
     db = await get_database()
 
-    analysis = await db.stpa_analyses.find_one({"project_id": project_id})
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
     if not analysis:
         raise HTTPException(status_code=404, detail="STPA analysis not found")
-
-    analysis_id = str(analysis["_id"])
 
     count = await db.stpa_constraints.count_documents({"analysis_id": analysis_id})
     constraint_id = f"SC-{count + 1}"
@@ -119,6 +123,13 @@ async def create_constraint(
 
     result = await db.stpa_constraints.insert_one(doc)
 
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="lhc",
+        analysis_id=analysis_id,
+    )
+
     return {
         "constraint": {
             "id": str(result.inserted_id),
@@ -135,9 +146,9 @@ async def create_constraint(
     }
 
 
-@router.patch("/analyses/{project_id}/constraints/{constraint_id}")
+@router.patch("/analyses/{analysis_id}/constraints/{constraint_id}")
 async def update_constraint(
-    project_id: str,
+    analysis_id: str,
     constraint_id: str,
     data: UpdateConstraintRequest,
     user: dict = Depends(verify_supabase_token),
@@ -145,7 +156,10 @@ async def update_constraint(
     """Update a constraint."""
     db = await get_database()
 
-    analysis = await db.stpa_analyses.find_one({"project_id": project_id})
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
     if not analysis:
         raise HTTPException(status_code=404, detail="STPA analysis not found")
 
@@ -158,13 +172,20 @@ async def update_constraint(
         updates["linked_hazard_ids"] = data.linked_hazard_ids
 
     result = await db.stpa_constraints.find_one_and_update(
-        {"analysis_id": str(analysis["_id"]), "constraint_id": constraint_id},
+        {"analysis_id": analysis_id, "constraint_id": constraint_id},
         {"$set": updates},
         return_document=True,
     )
 
     if not result:
         raise HTTPException(status_code=404, detail="Constraint not found")
+
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="lhc",
+        analysis_id=analysis_id,
+    )
 
     return {
         "constraint": {
@@ -182,24 +203,34 @@ async def update_constraint(
     }
 
 
-@router.delete("/analyses/{project_id}/constraints/{constraint_id}")
+@router.delete("/analyses/{analysis_id}/constraints/{constraint_id}")
 async def delete_constraint(
-    project_id: str,
+    analysis_id: str,
     constraint_id: str,
     user: dict = Depends(verify_supabase_token),
 ):
     """Delete a constraint."""
     db = await get_database()
 
-    analysis = await db.stpa_analyses.find_one({"project_id": project_id})
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
     if not analysis:
         raise HTTPException(status_code=404, detail="STPA analysis not found")
 
     result = await db.stpa_constraints.delete_one(
-        {"analysis_id": str(analysis["_id"]), "constraint_id": constraint_id}
+        {"analysis_id": analysis_id, "constraint_id": constraint_id}
     )
 
     if result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Constraint not found")
+
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="lhc",
+        analysis_id=analysis_id,
+    )
 
     return {"message": "Constraint deleted", "constraint_id": constraint_id}

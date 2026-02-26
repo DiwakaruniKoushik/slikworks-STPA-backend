@@ -6,12 +6,14 @@ Hazards link to Losses via linked_loss_ids.
 """
 
 from datetime import datetime, timezone
+from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from typing import Optional, List
 
 from app.auth import verify_supabase_token
 from app.db import get_database
+from app.utils.webhook_helper import trigger_stpa_update_webhook
 
 router = APIRouter()
 
@@ -36,19 +38,20 @@ class UpdateHazardRequest(BaseModel):
 # ENDPOINTS
 # ============================================================================
 
-@router.get("/analyses/{project_id}/hazards")
+@router.get("/analyses/{analysis_id}/hazards")
 async def list_hazards(
-    project_id: str,
+    analysis_id: str,
     user: dict = Depends(verify_supabase_token),
 ):
     """List all hazards for a project's STPA analysis with linked loss details."""
     db = await get_database()
 
-    analysis = await db.stpa_analyses.find_one({"project_id": project_id})
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
     if not analysis:
         raise HTTPException(status_code=404, detail="STPA analysis not found")
-
-    analysis_id = str(analysis["_id"])
 
     # Get all losses for this analysis (for populating linked loss names)
     losses_map = {}
@@ -85,20 +88,21 @@ async def list_hazards(
     return {"hazards": hazards, "total": len(hazards)}
 
 
-@router.post("/analyses/{project_id}/hazards", status_code=201)
+@router.post("/analyses/{analysis_id}/hazards", status_code=201)
 async def create_hazard(
-    project_id: str,
+    analysis_id: str,
     data: CreateHazardRequest,
     user: dict = Depends(verify_supabase_token),
 ):
     """Create a new hazard."""
     db = await get_database()
 
-    analysis = await db.stpa_analyses.find_one({"project_id": project_id})
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
     if not analysis:
         raise HTTPException(status_code=404, detail="STPA analysis not found")
-
-    analysis_id = str(analysis["_id"])
 
     count = await db.stpa_hazards.count_documents({"analysis_id": analysis_id})
     hazard_id = f"H-{count + 1}"
@@ -118,6 +122,13 @@ async def create_hazard(
 
     result = await db.stpa_hazards.insert_one(doc)
 
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="lhc",
+        analysis_id=analysis_id,
+    )
+
     return {
         "hazard": {
             "id": str(result.inserted_id),
@@ -134,9 +145,9 @@ async def create_hazard(
     }
 
 
-@router.patch("/analyses/{project_id}/hazards/{hazard_id}")
+@router.patch("/analyses/{analysis_id}/hazards/{hazard_id}")
 async def update_hazard(
-    project_id: str,
+    analysis_id: str,
     hazard_id: str,
     data: UpdateHazardRequest,
     user: dict = Depends(verify_supabase_token),
@@ -144,7 +155,10 @@ async def update_hazard(
     """Update a hazard."""
     db = await get_database()
 
-    analysis = await db.stpa_analyses.find_one({"project_id": project_id})
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
     if not analysis:
         raise HTTPException(status_code=404, detail="STPA analysis not found")
 
@@ -157,13 +171,20 @@ async def update_hazard(
         updates["linked_loss_ids"] = data.linked_loss_ids
 
     result = await db.stpa_hazards.find_one_and_update(
-        {"analysis_id": str(analysis["_id"]), "hazard_id": hazard_id},
+        {"analysis_id": analysis_id, "hazard_id": hazard_id},
         {"$set": updates},
         return_document=True,
     )
 
     if not result:
         raise HTTPException(status_code=404, detail="Hazard not found")
+
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="lhc",
+        analysis_id=analysis_id,
+    )
 
     return {
         "hazard": {
@@ -181,20 +202,21 @@ async def update_hazard(
     }
 
 
-@router.delete("/analyses/{project_id}/hazards/{hazard_id}")
+@router.delete("/analyses/{analysis_id}/hazards/{hazard_id}")
 async def delete_hazard(
-    project_id: str,
+    analysis_id: str,
     hazard_id: str,
     user: dict = Depends(verify_supabase_token),
 ):
     """Delete a hazard. Also removes references from linked constraints."""
     db = await get_database()
 
-    analysis = await db.stpa_analyses.find_one({"project_id": project_id})
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
     if not analysis:
         raise HTTPException(status_code=404, detail="STPA analysis not found")
-
-    analysis_id = str(analysis["_id"])
 
     result = await db.stpa_hazards.delete_one(
         {"analysis_id": analysis_id, "hazard_id": hazard_id}
@@ -207,6 +229,13 @@ async def delete_hazard(
     await db.stpa_constraints.update_many(
         {"analysis_id": analysis_id},
         {"$pull": {"linked_hazard_ids": hazard_id}},
+    )
+
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="lhc",
+        analysis_id=analysis_id,
     )
 
     return {"message": "Hazard deleted", "hazard_id": hazard_id}

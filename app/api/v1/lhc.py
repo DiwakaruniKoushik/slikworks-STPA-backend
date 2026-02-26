@@ -5,6 +5,7 @@ LHC (Losses, Hazards, Constraints) Excel Import endpoints.
 Handles bulk import of LHC data from Excel files.
 """
 
+from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from pydantic import BaseModel
 from typing import List, Dict, Any, Optional
@@ -14,6 +15,7 @@ import logging
 from app.auth import verify_supabase_token
 from app.db import get_database
 from app.services.excel_service import ExcelService, LHCImportData, ExcelParseResult
+from app.utils.webhook_helper import trigger_stpa_update_webhook
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -30,25 +32,30 @@ class LHCImportPreviewResponse(BaseModel):
     losses_count: int = 0
     hazards_count: int = 0
     constraints_count: int = 0
+    guidewords_count: int = 0
     errors: List[str] = []
     warnings: List[str] = []
     duplicate_losses: List[str] = []
     duplicate_hazards: List[str] = []
     duplicate_constraints: List[str] = []
+    duplicate_guidewords: List[str] = []
 
 class LHCImportRequest(BaseModel):
     project_id: str
     import_losses: bool = True
     import_hazards: bool = True
     import_constraints: bool = True
+    import_guidewords: bool = True
 
 class LHCImportResponse(BaseModel):
     losses_added: int = 0
     hazards_added: int = 0
     constraints_added: int = 0
+    guidewords_added: int = 0
     losses_skipped: int = 0
     hazards_skipped: int = 0
     constraints_skipped: int = 0
+    guidewords_skipped: int = 0
     errors: List[str] = []
 
 
@@ -56,23 +63,26 @@ class LHCImportResponse(BaseModel):
 # HELPER FUNCTIONS
 # ============================================================================
 
-async def _get_existing_names(db, project_id: str) -> Dict[str, List[str]]:
+async def _get_existing_names(db, analysis_id: str) -> Dict[str, List[str]]:
     """Get existing names for each LHC type to check for duplicates"""
-    analysis = await db.stpa_analyses.find_one({"project_id": project_id})
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
     if not analysis:
         raise HTTPException(status_code=404, detail="STPA analysis not found")
-
-    analysis_id = str(analysis["_id"])
 
     # Get existing names
     losses = await db.stpa_losses.find({"analysis_id": analysis_id}).to_list(None)
     hazards = await db.stpa_hazards.find({"analysis_id": analysis_id}).to_list(None)
     constraints = await db.stpa_constraints.find({"analysis_id": analysis_id}).to_list(None)
+    guidewords = await db.stpa_guidewords.find({"analysis_id": analysis_id}).to_list(None)
 
     return {
         "losses": [loss["name"] for loss in losses],
         "hazards": [hazard["name"] for hazard in hazards],
-        "constraints": [constraint["name"] for constraint in constraints]
+        "constraints": [constraint["name"] for constraint in constraints],
+        "guidewords": [guideword["name"] for guideword in guidewords],
     }
 
 async def _generate_next_id(
@@ -99,9 +109,9 @@ async def _generate_next_id(
 # ENDPOINTS
 # ============================================================================
 
-@router.post("/analyses/{project_id}/lhc/preview")
+@router.post("/analyses/{analysis_id}/lhc/preview")
 async def preview_lhc_import(
-    project_id: str,
+    analysis_id: str,
     file: UploadFile = File(...),
     user: dict = Depends(verify_supabase_token),
 ):
@@ -126,7 +136,7 @@ async def preview_lhc_import(
 
         # Get existing names for duplicate checking
         db = await get_database()
-        existing_names = await _get_existing_names(db, project_id)
+        existing_names = await _get_existing_names(db, analysis_id)
 
         # Validate for conflicts
         validation_errors, validation_warnings = ExcelService.validate_import_data(
@@ -137,6 +147,7 @@ async def preview_lhc_import(
         duplicate_losses = []
         duplicate_hazards = []
         duplicate_constraints = []
+        duplicate_guidewords = []
 
         for item in parse_result.data.losses:
             if item["name"] in existing_names["losses"]:
@@ -150,15 +161,21 @@ async def preview_lhc_import(
             if item["name"] in existing_names["constraints"]:
                 duplicate_constraints.append(item["name"])
 
+        for item in parse_result.data.guidewords:
+            if item["name"] in existing_names["guidewords"]:
+                duplicate_guidewords.append(item["name"])
+
         return LHCImportPreviewResponse(
             losses_count=len(parse_result.data.losses),
             hazards_count=len(parse_result.data.hazards),
             constraints_count=len(parse_result.data.constraints),
+            guidewords_count=len(parse_result.data.guidewords),
             errors=parse_result.errors + validation_errors,
             warnings=parse_result.warnings + validation_warnings,
             duplicate_losses=duplicate_losses,
             duplicate_hazards=duplicate_hazards,
-            duplicate_constraints=duplicate_constraints
+            duplicate_constraints=duplicate_constraints,
+            duplicate_guidewords=duplicate_guidewords,
         )
 
     except Exception as e:
@@ -166,13 +183,14 @@ async def preview_lhc_import(
         raise HTTPException(status_code=500, detail=f"Failed to preview import: {str(e)}")
 
 
-@router.post("/analyses/{project_id}/lhc/import")
+@router.post("/analyses/{analysis_id}/lhc/import")
 async def import_lhc_data(
-    project_id: str,
+    analysis_id: str,
     file: UploadFile = File(...),
     import_losses: bool = Form(True),
     import_hazards: bool = Form(True),
     import_constraints: bool = Form(True),
+    import_guidewords: bool = Form(True),
     user: dict = Depends(verify_supabase_token),
 ):
     """
@@ -193,11 +211,13 @@ async def import_lhc_data(
 
         # Get database and analysis
         db = await get_database()
-        analysis = await db.stpa_analyses.find_one({"project_id": project_id})
+        try:
+            analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid analysis ID")
         if not analysis:
             raise HTTPException(status_code=404, detail="STPA analysis not found")
 
-        analysis_id = str(analysis["_id"])
         user_email = user.get("email", "unknown")
 
         # Track results
@@ -208,6 +228,8 @@ async def import_lhc_data(
             "losses_skipped": 0,
             "hazards_skipped": 0,
             "constraints_skipped": 0,
+            "guidewords_added": 0,
+            "guidewords_skipped": 0,
             "errors": []
         }
 
@@ -215,6 +237,7 @@ async def import_lhc_data(
         import_losses_bool = str(import_losses).lower() == 'true'
         import_hazards_bool = str(import_hazards).lower() == 'true'
         import_constraints_bool = str(import_constraints).lower() == 'true'
+        import_guidewords_bool = str(import_guidewords).lower() == 'true'
 
         # Import losses
         if import_losses_bool and parse_result.data.losses:
@@ -236,6 +259,20 @@ async def import_lhc_data(
                 db, analysis_id, user_email, "stpa_constraints", "constraint_id", "SC",
                 parse_result.data.constraints, results, "constraints"
             )
+
+        # Import guidewords
+        if import_guidewords_bool and parse_result.data.guidewords:
+            await _import_items(
+                db, analysis_id, user_email, "stpa_guidewords", "guideword_id", "GW",
+                parse_result.data.guidewords, results, "guidewords"
+            )
+
+        await trigger_stpa_update_webhook(
+            project_id=analysis["project_id"],
+            user_email=user_email,
+            update_type="lhc",
+            analysis_id=analysis_id,
+        )
 
         return LHCImportResponse(**results)
 
@@ -269,12 +306,14 @@ async def _import_items(db, analysis_id: str, user_email: str, collection: str,
                 "analysis_id": analysis_id,
                 id_field: next_id,
                 "name": item["name"],
-                "description": item["description"],
                 "created_by": user_email,
                 "updated_by": user_email,
                 "created_at": datetime.now(timezone.utc),
                 "updated_at": datetime.now(timezone.utc)
             }
+
+            if collection != "stpa_guidewords":
+                doc["description"] = item.get("description", "")
 
             # Add type-specific fields
             if collection == "stpa_hazards":

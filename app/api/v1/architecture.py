@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from io import BytesIO
 from typing import Dict, Any, List, Optional
 
+from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -23,6 +24,7 @@ from pydantic import BaseModel
 from app.auth import verify_supabase_token
 from app.db import get_database
 from app.config import settings
+from app.utils.webhook_helper import trigger_stpa_update_webhook
 
 logger = logging.getLogger(__name__)
 
@@ -224,22 +226,25 @@ def transform_ai_response(ai_result: Dict) -> List[Dict[str, Any]]:
 # DIAGRAM ENDPOINTS
 # ============================================================================
 
-@router.post("/analyses/{project_id}/architecture/diagram")
+@router.post("/analyses/{analysis_id}/architecture/diagram")
 async def upload_diagram(
-    project_id: str,
+    analysis_id: str,
     file: UploadFile = File(...),
     user: dict = Depends(verify_supabase_token),
 ):
     """Upload architecture diagram image (one-time only)."""
     db = await get_database()
 
-    analysis = await db.stpa_analyses.find_one({"project_id": project_id})
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
     if not analysis:
         raise HTTPException(status_code=404, detail="STPA analysis not found")
 
     # Check if diagram already exists — no replacement allowed
     existing = await db.stpa_architecture.find_one(
-        {"analysis_id": str(analysis["_id"])}
+        {"analysis_id": analysis_id}
     )
     if existing and existing.get("diagram_data"):
         raise HTTPException(
@@ -269,7 +274,7 @@ async def upload_diagram(
     else:
         await db.stpa_architecture.insert_one(
             {
-                "analysis_id": str(analysis["_id"]),
+                "analysis_id": analysis_id,
                 "diagram_data": Binary(image_data),
                 "diagram_mime": mime,
                 "diagram_size": len(image_data),
@@ -278,6 +283,13 @@ async def upload_diagram(
             }
         )
 
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="architecture",
+        analysis_id=analysis_id,
+    )
+
     return {
         "message": "Diagram uploaded successfully",
         "mime": mime,
@@ -285,20 +297,23 @@ async def upload_diagram(
     }
 
 
-@router.get("/analyses/{project_id}/architecture/diagram")
+@router.get("/analyses/{analysis_id}/architecture/diagram")
 async def get_diagram(
-    project_id: str,
+    analysis_id: str,
     user: dict = Depends(verify_supabase_token),
 ):
     """Retrieve the architecture diagram image."""
     db = await get_database()
 
-    analysis = await db.stpa_analyses.find_one({"project_id": project_id})
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
     if not analysis:
         raise HTTPException(status_code=404, detail="STPA analysis not found")
 
     arch = await db.stpa_architecture.find_one(
-        {"analysis_id": str(analysis["_id"])}
+        {"analysis_id": analysis_id}
     )
     if not arch or not arch.get("diagram_data"):
         raise HTTPException(status_code=404, detail="No diagram found")
@@ -313,19 +328,20 @@ async def get_diagram(
 # AI ANALYSIS ENDPOINT
 # ============================================================================
 
-@router.post("/analyses/{project_id}/architecture/analyze")
+@router.post("/analyses/{analysis_id}/architecture/analyze")
 async def analyze_diagram(
-    project_id: str,
+    analysis_id: str,
     user: dict = Depends(verify_supabase_token),
 ):
     """Run AI analysis on the uploaded diagram to extract controllers and control actions."""
     db = await get_database()
 
-    analysis = await db.stpa_analyses.find_one({"project_id": project_id})
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
     if not analysis:
         raise HTTPException(status_code=404, detail="STPA analysis not found")
-
-    analysis_id = str(analysis["_id"])
 
     arch = await db.stpa_architecture.find_one({"analysis_id": analysis_id})
     if not arch or not arch.get("diagram_data"):
@@ -363,6 +379,13 @@ async def analyze_diagram(
             )
         await db.stpa_controllers.insert_many(docs)
 
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="architecture",
+        analysis_id=analysis_id,
+    )
+
     return {
         "success": True,
         "message": f"Extracted {len(controllers)} controllers",
@@ -374,19 +397,20 @@ async def analyze_diagram(
 # GET ARCHITECTURE (full data)
 # ============================================================================
 
-@router.get("/analyses/{project_id}/architecture")
+@router.get("/analyses/{analysis_id}/architecture")
 async def get_architecture(
-    project_id: str,
+    analysis_id: str,
     user: dict = Depends(verify_supabase_token),
 ):
     """Get full architecture data: diagram info and controllers with control actions."""
     db = await get_database()
 
-    analysis = await db.stpa_analyses.find_one({"project_id": project_id})
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
     if not analysis:
         raise HTTPException(status_code=404, detail="STPA analysis not found")
-
-    analysis_id = str(analysis["_id"])
 
     arch = await db.stpa_architecture.find_one({"analysis_id": analysis_id})
     has_diagram = bool(arch and arch.get("diagram_data"))
@@ -418,20 +442,21 @@ async def get_architecture(
 # CONTROLLER CRUD
 # ============================================================================
 
-@router.post("/analyses/{project_id}/controllers", status_code=201)
+@router.post("/analyses/{analysis_id}/controllers", status_code=201)
 async def create_controller(
-    project_id: str,
+    analysis_id: str,
     data: ControllerCreate,
     user: dict = Depends(verify_supabase_token),
 ):
     """Manually add a controller with its control actions."""
     db = await get_database()
 
-    analysis = await db.stpa_analyses.find_one({"project_id": project_id})
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
     if not analysis:
         raise HTTPException(status_code=404, detail="STPA analysis not found")
-
-    analysis_id = str(analysis["_id"])
 
     count = await db.stpa_controllers.count_documents({"analysis_id": analysis_id})
     controller_id = f"CTRL-{count + 1}"
@@ -459,6 +484,13 @@ async def create_controller(
 
     await db.stpa_controllers.insert_one(doc)
 
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="architecture",
+        analysis_id=analysis_id,
+    )
+
     return {
         "controller": {
             "controller_id": controller_id,
@@ -472,9 +504,9 @@ async def create_controller(
     }
 
 
-@router.patch("/analyses/{project_id}/controllers/{controller_id}")
+@router.patch("/analyses/{analysis_id}/controllers/{controller_id}")
 async def update_controller(
-    project_id: str,
+    analysis_id: str,
     controller_id: str,
     data: ControllerUpdate,
     user: dict = Depends(verify_supabase_token),
@@ -482,7 +514,10 @@ async def update_controller(
     """Update a controller and/or its control actions."""
     db = await get_database()
 
-    analysis = await db.stpa_analyses.find_one({"project_id": project_id})
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
     if not analysis:
         raise HTTPException(status_code=404, detail="STPA analysis not found")
 
@@ -506,13 +541,20 @@ async def update_controller(
         updates["control_actions"] = actions
 
     result = await db.stpa_controllers.find_one_and_update(
-        {"analysis_id": str(analysis["_id"]), "controller_id": controller_id},
+        {"analysis_id": analysis_id, "controller_id": controller_id},
         {"$set": updates},
         return_document=True,
     )
 
     if not result:
         raise HTTPException(status_code=404, detail="Controller not found")
+
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="architecture",
+        analysis_id=analysis_id,
+    )
 
     return {
         "controller": {
@@ -527,24 +569,34 @@ async def update_controller(
     }
 
 
-@router.delete("/analyses/{project_id}/controllers/{controller_id}")
+@router.delete("/analyses/{analysis_id}/controllers/{controller_id}")
 async def delete_controller(
-    project_id: str,
+    analysis_id: str,
     controller_id: str,
     user: dict = Depends(verify_supabase_token),
 ):
     """Delete a controller and all its control actions."""
     db = await get_database()
 
-    analysis = await db.stpa_analyses.find_one({"project_id": project_id})
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
     if not analysis:
         raise HTTPException(status_code=404, detail="STPA analysis not found")
 
     result = await db.stpa_controllers.delete_one(
-        {"analysis_id": str(analysis["_id"]), "controller_id": controller_id}
+        {"analysis_id": analysis_id, "controller_id": controller_id}
     )
 
     if result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Controller not found")
+
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="architecture",
+        analysis_id=analysis_id,
+    )
 
     return {"message": "Controller deleted", "controller_id": controller_id}

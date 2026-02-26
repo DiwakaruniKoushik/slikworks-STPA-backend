@@ -6,6 +6,7 @@ STPA Causal Analysis endpoints.
 - GET   /cause           – fetch all cause rows for a project
 - POST  /cause/analyze   – run Claude analysis (severity + triggering conditions)
 - PATCH /cause/{tc_id}   – update a single cause row (recommended_actions, etc.)
+- DELETE /cause/{tc_id}  – delete a single triggering condition row
 """
 
 import asyncio
@@ -15,12 +16,14 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import anthropic
+from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from app.auth import verify_supabase_token
 from app.config import settings
 from app.db import get_database
+from app.utils.webhook_helper import trigger_stpa_update_webhook
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -105,13 +108,6 @@ def _compute_risk_band(score: int) -> str:
     if score >= 4:
         return "Low"
     return "Very Low"
-
-
-async def _get_analysis_id(db, project_id: str) -> str:
-    analysis = await db.stpa_analyses.find_one({"project_id": project_id})
-    if not analysis:
-        raise HTTPException(status_code=404, detail="STPA analysis not found")
-    return str(analysis["_id"])
 
 
 # ============================================================================
@@ -223,8 +219,11 @@ Return a JSON array with one object per hazard:
 def _build_tc_prompt(uca_data: Dict) -> str:
     levels_str = ", ".join(LIKELIHOOD_LEVELS)
     return f"""Analyze the following Unsafe Control Action and generate 3 to 4 triggering conditions.
-
-Each triggering condition describes a specific scenario or cause that could lead to this UCA occurring.
+Given an identified uncontrollable action, a triggering condition is usually an external circumstance that activates a system performance limitation and can lead to a hazardous scenario in the absence of a malfunction.
+Triggering conditions may arise from:
+1. Environmental or scene characteristics
+2. ODD boundary proximity or exceedance
+3. Reasonably foreseeable misuse
 
 UCA ID: {uca_data["generated_uca_id"]}
 UCA Description: {uca_data["generated_uca"]}
@@ -252,14 +251,19 @@ Return JSON in this exact format:
 # ============================================================================
 
 
-@router.get("/analyses/{project_id}/cause")
+@router.get("/analyses/{analysis_id}/cause")
 async def get_cause_rows(
-    project_id: str,
+    analysis_id: str,
     user: dict = Depends(verify_supabase_token),
 ):
     """Return all persisted cause rows for a project."""
     db = await get_database()
-    analysis_id = await _get_analysis_id(db, project_id)
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
+    if not analysis:
+        raise HTTPException(status_code=404, detail="STPA analysis not found")
 
     cursor = db.stpa_cause_rows.find({"analysis_id": analysis_id}).sort("created_at", 1)
     rows: List[Dict[str, Any]] = []
@@ -291,9 +295,9 @@ async def get_cause_rows(
 # ============================================================================
 
 
-@router.post("/analyses/{project_id}/cause/analyze")
+@router.post("/analyses/{analysis_id}/cause/analyze")
 async def analyze_cause(
-    project_id: str,
+    analysis_id: str,
     user: dict = Depends(verify_supabase_token),
 ):
     """
@@ -305,13 +309,18 @@ async def analyze_cause(
     4. Call 2: Triggering conditions per UCA (concurrent, limit 4).
     5. Merge & persist results.
     """
-    print(f"[CAUSE] analyze_start project_id={project_id}")
+    print(f"[CAUSE] analyze_start analysis_id={analysis_id}")
     if not settings.ANTHROPIC_API_KEY:
         print("[CAUSE] anthropic_api_key_missing")
         raise HTTPException(status_code=500, detail="Anthropic API key not configured")
 
     db = await get_database()
-    analysis_id = await _get_analysis_id(db, project_id)
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
+    if not analysis:
+        raise HTTPException(status_code=404, detail="STPA analysis not found")
     print(f"[CAUSE] analysis_id={analysis_id}")
 
     # --- 1. Gather analyzed UCA rows ---
@@ -581,6 +590,14 @@ async def analyze_cause(
     print(
         f"[CAUSE] analyze_complete analyzed_ucas={len(uca_data_list) - len(skipped_ucas)} skipped_ucas={len(skipped_ucas)} persisted_rows={len(persisted_rows)}"
     )
+
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="cause",
+        analysis_id=analysis_id,
+    )
+
     return {
         "success": True,
         "message": f"Analyzed {len(uca_data_list) - len(skipped_ucas)} UCAs, generated {len(persisted_rows)} triggering condition rows",
@@ -598,15 +615,20 @@ async def analyze_cause(
 # ============================================================================
 
 
-@router.post("/analyses/{project_id}/cause/row")
+@router.post("/analyses/{analysis_id}/cause/row")
 async def create_cause_row(
-    project_id: str,
+    analysis_id: str,
     data: CauseRowCreateRequest,
     user: dict = Depends(verify_supabase_token),
 ):
     """Manually add a triggering condition row for a given UCA."""
     db = await get_database()
-    analysis_id = await _get_analysis_id(db, project_id)
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
+    if not analysis:
+        raise HTTPException(status_code=404, detail="STPA analysis not found")
 
     uca_row = await db.stpa_uca_rows.find_one({
         "analysis_id": analysis_id,
@@ -660,6 +682,13 @@ async def create_cause_row(
 
     await db.stpa_cause_rows.insert_one(row_doc)
 
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="cause",
+        analysis_id=analysis_id,
+    )
+
     row_doc.pop("_id", None)
     return row_doc
 
@@ -669,16 +698,21 @@ async def create_cause_row(
 # ============================================================================
 
 
-@router.patch("/analyses/{project_id}/cause/{tc_id}")
+@router.patch("/analyses/{analysis_id}/cause/{tc_id}")
 async def update_cause_row(
-    project_id: str,
+    analysis_id: str,
     tc_id: str,
     data: CauseRowUpdateRequest,
     user: dict = Depends(verify_supabase_token),
 ):
     """Update editable fields for a single cause row."""
     db = await get_database()
-    analysis_id = await _get_analysis_id(db, project_id)
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
+    if not analysis:
+        raise HTTPException(status_code=404, detail="STPA analysis not found")
 
     now = datetime.now(timezone.utc)
     set_fields: Dict[str, Any] = {
@@ -724,3 +758,34 @@ async def update_cause_row(
         raise HTTPException(status_code=404, detail="Cause row not found")
 
     return {"tc_id": tc_id, "updated_at": now.isoformat(), **{k: v for k, v in set_fields.items() if k not in ("updated_by", "updated_at")}}
+
+
+@router.delete("/analyses/{analysis_id}/cause/{tc_id}")
+async def delete_cause_row(
+    analysis_id: str,
+    tc_id: str,
+    user: dict = Depends(verify_supabase_token),
+):
+    """Delete one triggering condition row."""
+    db = await get_database()
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
+    if not analysis:
+        raise HTTPException(status_code=404, detail="STPA analysis not found")
+
+    result = await db.stpa_cause_rows.delete_one(
+        {"analysis_id": analysis_id, "tc_id": tc_id}
+    )
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Cause row not found")
+
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="cause",
+        analysis_id=analysis_id,
+    )
+
+    return {"message": "Cause row deleted", "tc_id": tc_id}

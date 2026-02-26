@@ -55,6 +55,14 @@ class Settings(BaseSettings):
         return origins
 
     CORS_ORIGINS: List[str] = []
+    COLLABORATION_BACKEND_URL: str = ""
+
+    @property
+    def collaboration_backend_url(self) -> str:
+        env = self.RAILWAY_ENVIRONMENT or self.ENVIRONMENT
+        if env == "production":
+            return "https://slikworks-projectlevel-backend-production.up.railway.app"
+        return "https://slikworks-projectlevel-backend-preview.up.railway.app"
 
     class Config:
         env_file = ".env"
@@ -63,11 +71,13 @@ class Settings(BaseSettings):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.CORS_ORIGINS = self.cors_origins
+        self.COLLABORATION_BACKEND_URL = self.collaboration_backend_url
         env = self.RAILWAY_ENVIRONMENT or self.ENVIRONMENT
         print(f"  STPA Backend Configuration:")
         print(f"   Environment: {env}")
         print(f"   Database: {self.MONGODB_DATABASE}")
         print(f"   Port: {self.PORT}")
+        print(f"   Collaboration Backend: {self.COLLABORATION_BACKEND_URL}")
 
 
 settings = Settings()
