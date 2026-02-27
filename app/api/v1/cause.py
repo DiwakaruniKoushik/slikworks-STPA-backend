@@ -78,6 +78,12 @@ class CauseRowCreateRequest(BaseModel):
     recommended_actions: Optional[str] = ""
 
 
+class AdditionalCauseAnalyzeRequest(BaseModel):
+    generated_uca_id: str
+    count: int  # 1..4
+    description: Optional[str] = ""
+
+
 # ============================================================================
 # HELPERS
 # ============================================================================
@@ -216,15 +222,64 @@ Return a JSON array with one object per hazard:
 ]"""
 
 
-def _build_tc_prompt(uca_data: Dict) -> str:
-    levels_str = ", ".join(LIKELIHOOD_LEVELS)
-    return f"""Analyze the following Unsafe Control Action and generate 3 to 4 triggering conditions.
-Given an identified uncontrollable action, a triggering condition is usually an external circumstance that activates a system performance limitation and can lead to a hazardous scenario in the absence of a malfunction.
-Triggering conditions may arise from:
+TEMPLATE_TC_INSTRUCTIONS = {
+    "sotif": """Triggering conditions MUST focus on SOTIF-related causes:
+1. Environmental or scene characteristics (weather, lighting, occlusion, road geometry)
+2. ODD boundary proximity or exceedance (speed limits, geographic/environmental edge cases)
+3. Reasonably foreseeable misuse by drivers or operators""",
+    "ai_ml": """Triggering conditions MUST focus on AI/ML-related causes:
+1. Sensor/perception ambiguity or degradation (adversarial inputs, rare object classes, domain shift)
+2. Model uncertainty and confidence calibration failures (out-of-distribution inputs, overconfident predictions)
+3. Training data distribution gaps or bias (underrepresented scenarios, labeling errors)
+4. Sensor fusion inconsistency or timing misalignment""",
+}
+
+TEMPLATE_TC_DEFAULT = """Triggering conditions may arise from:
 1. Environmental or scene characteristics
 2. ODD boundary proximity or exceedance
-3. Reasonably foreseeable misuse
+3. Reasonably foreseeable misuse"""
 
+
+def _build_tc_prompt(
+    uca_data: Dict,
+    template_type: str = "",
+    requested_count: Optional[int] = None,
+    user_hint: str = "",
+    existing_tcs: Optional[List[Dict]] = None,
+) -> str:
+    levels_str = ", ".join(LIKELIHOOD_LEVELS)
+    count_str = f"exactly {requested_count}" if requested_count else "3 to 4"
+    tc_instructions = TEMPLATE_TC_INSTRUCTIONS.get(
+        template_type.replace("-", "_"),
+        TEMPLATE_TC_DEFAULT,
+    )
+
+    existing_section = ""
+    if existing_tcs:
+        descs = json.dumps(
+            [{"tc_id": tc.get("tc_id", ""), "tc_description": tc.get("tc_description", "")} for tc in existing_tcs],
+            indent=2,
+        )
+        existing_section = f"""
+The following triggering conditions have ALREADY been generated for this UCA.
+You MUST NOT repeat or rephrase any of them. Generate only NEW and DIFFERENT conditions.
+Existing triggering conditions:
+{descs}
+"""
+
+    hint_section = ""
+    if user_hint:
+        hint_section = f"""
+The user has provided additional context to guide your analysis:
+"{user_hint}"
+Focus your new triggering conditions in the direction indicated by this hint.
+"""
+
+    return f"""Analyze the following Unsafe Control Action and generate {count_str} triggering conditions.
+Given an identified uncontrollable action, a triggering condition is usually an external circumstance that activates a system performance limitation and can lead to a hazardous scenario in the absence of a malfunction.
+
+{tc_instructions}
+{existing_section}{hint_section}
 UCA ID: {uca_data["generated_uca_id"]}
 UCA Description: {uca_data["generated_uca"]}
 Context: {uca_data["context"]}
@@ -446,10 +501,12 @@ async def analyze_cause(
     # --- 7. Call 2: TC per UCA (concurrent with semaphore) ---
     semaphore = asyncio.Semaphore(CONCURRENCY_LIMIT)
 
+    template_type = analysis.get("template_type", "sotif")
+
     async def _analyze_one_uca(uca_entry: Dict) -> Optional[Dict]:
         async with semaphore:
             print(f"[CAUSE][UCA] start generated_uca_id={uca_entry['generated_uca_id']}")
-            prompt = _build_tc_prompt(uca_entry)
+            prompt = _build_tc_prompt(uca_entry, template_type=template_type)
             result = await _call_claude_with_retry(client, prompt)
             if result is None:
                 print(f"[CAUSE][UCA] failed generated_uca_id={uca_entry['generated_uca_id']}")
@@ -609,6 +666,204 @@ async def analyze_cause(
 
 
 # ============================================================================
+# POST  –  analyze additional TCs for a single UCA
+# (Must be defined BEFORE the PATCH /{tc_id} route so FastAPI matches the
+#  literal path before the parameterized one.)
+# ============================================================================
+
+
+def _next_tc_sequence(existing_tc_ids: List[str]) -> int:
+    """Return next TC sequence number based on max existing."""
+    max_seq = 0
+    for tc_id in existing_tc_ids:
+        parts = tc_id.rsplit("__TC-", 1)
+        if len(parts) == 2:
+            try:
+                seq = int(parts[1])
+                if seq > max_seq:
+                    max_seq = seq
+            except ValueError:
+                pass
+    return max_seq + 1
+
+
+@router.post("/analyses/{analysis_id}/cause/analyze/additional")
+async def analyze_additional_cause(
+    analysis_id: str,
+    data: AdditionalCauseAnalyzeRequest,
+    user: dict = Depends(verify_supabase_token),
+):
+    """
+    Generate additional triggering conditions for a single UCA that already
+    has at least one cause row. Sends existing TCs into the prompt so Claude
+    avoids duplicates.
+    """
+    if data.count < 1 or data.count > 4:
+        raise HTTPException(status_code=422, detail="count must be between 1 and 4")
+    if data.description and len(data.description) > 200:
+        raise HTTPException(status_code=422, detail="description must be 200 characters or fewer")
+
+    if not settings.ANTHROPIC_API_KEY:
+        raise HTTPException(status_code=500, detail="Anthropic API key not configured")
+
+    db = await get_database()
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
+    if not analysis:
+        raise HTTPException(status_code=404, detail="STPA analysis not found")
+
+    template_type = analysis.get("template_type", "sotif")
+
+    uca_row = await db.stpa_uca_rows.find_one({
+        "analysis_id": analysis_id,
+        "generated_uca_id": data.generated_uca_id,
+    })
+    if not uca_row:
+        raise HTTPException(status_code=404, detail=f"UCA {data.generated_uca_id} not found")
+
+    existing_cursor = db.stpa_cause_rows.find({
+        "analysis_id": analysis_id,
+        "generated_uca_id": data.generated_uca_id,
+    }).sort("created_at", 1)
+    existing_rows: List[Dict[str, Any]] = []
+    async for doc in existing_cursor:
+        existing_rows.append(doc)
+
+    if len(existing_rows) == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="This UCA has no existing cause rows. Run the initial Perform Analysis first.",
+        )
+
+    # Resolve controller name
+    uca_id_parts = uca_row.get("uca_id", "").split("__")
+    controller_id = uca_id_parts[0] if uca_id_parts else ""
+    ctrl = await db.stpa_controllers.find_one({
+        "analysis_id": analysis_id,
+        "controller_id": controller_id,
+    })
+
+    uca_data = {
+        "generated_uca_id": data.generated_uca_id,
+        "generated_uca": uca_row.get("generated_uca", ""),
+        "context": uca_row.get("context", ""),
+        "hazard_name": uca_row.get("mapped_hazard_name", ""),
+        "hazard_id": uca_row.get("mapped_hazard_id", ""),
+    }
+
+    existing_tc_summaries = [
+        {"tc_id": r.get("tc_id", ""), "tc_description": r.get("tc_description", "")}
+        for r in existing_rows
+    ]
+
+    prompt = _build_tc_prompt(
+        uca_data,
+        template_type=template_type,
+        requested_count=data.count,
+        user_hint=data.description or "",
+        existing_tcs=existing_tc_summaries,
+    )
+
+    client = anthropic.AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
+    tc_result = await _call_claude_with_retry(client, prompt)
+
+    if tc_result is None:
+        raise HTTPException(status_code=500, detail="AI analysis failed after retries. Please try again.")
+
+    tcs = tc_result.get("triggering_conditions", []) if isinstance(tc_result, dict) else []
+    if not isinstance(tcs, list) or len(tcs) == 0:
+        raise HTTPException(status_code=500, detail="AI returned no triggering conditions. Please try again.")
+
+    # Severity from existing rows (reuse the same hazard severity)
+    severity_level = existing_rows[0].get("severity_level", "")
+    severity_rationale = existing_rows[0].get("severity_rationale", "")
+
+    existing_tc_ids = [r.get("tc_id", "") for r in existing_rows]
+    next_seq = _next_tc_sequence(existing_tc_ids)
+
+    now = datetime.now(timezone.utc)
+    persisted_rows: List[Dict[str, Any]] = []
+
+    for i, tc in enumerate(tcs):
+        if not isinstance(tc, dict):
+            continue
+
+        seq_num = next_seq + i
+        tc_id = f"{data.generated_uca_id}__TC-{str(seq_num).zfill(2)}"
+
+        likelihood_level = _to_slug(tc.get("likelihood_level", ""))
+        likelihood_rationale = tc.get("likelihood_rationale", "")
+        tc_description = tc.get("tc_description", "")
+
+        risk_score = _compute_risk_score(severity_level, likelihood_level)
+        risk_band = _compute_risk_band(risk_score) if risk_score is not None else ""
+
+        row_doc = {
+            "analysis_id": analysis_id,
+            "tc_id": tc_id,
+            "generated_uca_id": data.generated_uca_id,
+            "uca_description": uca_row.get("generated_uca", ""),
+            "context": uca_row.get("context", ""),
+            "hazard_id": uca_data["hazard_id"],
+            "hazard_name": uca_data["hazard_name"],
+            "controller_name": ctrl["name"] if ctrl else "",
+            "tc_description": tc_description,
+            "severity_level": severity_level,
+            "severity_rationale": severity_rationale,
+            "likelihood_level": likelihood_level,
+            "likelihood_rationale": likelihood_rationale,
+            "risk_score": risk_score,
+            "risk_band": risk_band,
+            "recommended_actions": "",
+            "comments": [],
+            "created_by": user["email"],
+            "created_at": now,
+            "updated_at": now,
+        }
+
+        await db.stpa_cause_rows.update_one(
+            {"analysis_id": analysis_id, "tc_id": tc_id},
+            {"$set": row_doc},
+            upsert=True,
+        )
+
+        persisted_rows.append({
+            "tc_id": tc_id,
+            "generated_uca_id": data.generated_uca_id,
+            "uca_description": uca_row.get("generated_uca", ""),
+            "context": uca_row.get("context", ""),
+            "hazard_id": uca_data["hazard_id"],
+            "hazard_name": uca_data["hazard_name"],
+            "controller_name": ctrl["name"] if ctrl else "",
+            "tc_description": tc_description,
+            "severity_level": severity_level,
+            "severity_rationale": severity_rationale,
+            "likelihood_level": likelihood_level,
+            "likelihood_rationale": likelihood_rationale,
+            "risk_score": risk_score,
+            "risk_band": risk_band,
+            "recommended_actions": "",
+            "comments": [],
+        })
+
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="cause",
+        analysis_id=analysis_id,
+    )
+
+    return {
+        "success": True,
+        "message": f"Generated {len(persisted_rows)} additional triggering condition(s) for {data.generated_uca_id}",
+        "new_rows": persisted_rows,
+        "total_new": len(persisted_rows),
+    }
+
+
+# ============================================================================
 # POST  –  manually add a triggering condition
 # (Must be defined BEFORE the PATCH /{tc_id} route so FastAPI matches the
 #  literal "/cause/row" path before the parameterized "/cause/{tc_id}" path.)
@@ -637,12 +892,14 @@ async def create_cause_row(
     if not uca_row:
         raise HTTPException(status_code=404, detail=f"UCA {data.generated_uca_id} not found")
 
-    existing_tcs = await db.stpa_cause_rows.count_documents({
-        "analysis_id": analysis_id,
-        "generated_uca_id": data.generated_uca_id,
-    })
-    tc_seq = f"TC-{str(existing_tcs + 1).zfill(2)}"
-    tc_id = f"{data.generated_uca_id}__{tc_seq}"
+    existing_tc_ids: List[str] = []
+    async for doc in db.stpa_cause_rows.find(
+        {"analysis_id": analysis_id, "generated_uca_id": data.generated_uca_id},
+        {"tc_id": 1},
+    ):
+        existing_tc_ids.append(doc.get("tc_id", ""))
+    next_seq = _next_tc_sequence(existing_tc_ids)
+    tc_id = f"{data.generated_uca_id}__TC-{str(next_seq).zfill(2)}"
 
     uca_id_parts = uca_row.get("uca_id", "").split("__")
     controller_id = uca_id_parts[0] if uca_id_parts else ""
