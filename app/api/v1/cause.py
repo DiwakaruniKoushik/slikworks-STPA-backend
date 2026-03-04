@@ -227,11 +227,22 @@ TEMPLATE_TC_INSTRUCTIONS = {
 1. Environmental or scene characteristics (weather, lighting, occlusion, road geometry)
 2. ODD boundary proximity or exceedance (speed limits, geographic/environmental edge cases)
 3. Reasonably foreseeable misuse by drivers or operators""",
-    "ai_ml": """Triggering conditions MUST focus on AI/ML-related causes:
-1. Sensor/perception ambiguity or degradation (adversarial inputs, rare object classes, domain shift)
-2. Model uncertainty and confidence calibration failures (out-of-distribution inputs, overconfident predictions)
-3. Training data distribution gaps or bias (underrepresented scenarios, labeling errors)
-4. Sensor fusion inconsistency or timing misalignment""",
+    "ai_ml": """Identify credible performance limitations within the following three subsystems that could contribute to the specified Unsafe Control Action and resulting Hazard in the given operational context:
+- Training Data
+- ML Model (Inference Behavior)
+- Post-Processing Logic
+
+Focus only on performance limitations (exclude hardware faults or random failures).
+Do not assume a specific ML architecture unless explicitly implied by the component.
+Only include limitations that are technically plausible within the provided context.
+
+For each limitation, classify the type of uncertainty using the following definitions:
+- Aleatoric: The limitation is due to environmental variability, sensor noise, or inherent randomness that cannot be eliminated.
+- Epistemic: The limitation is due to lack of knowledge, insufficient or biased training data, incomplete modeling, or generalization gaps.
+- Ontological: The limitation arises from ambiguity in category definitions or unclear class boundaries.
+- If more than one applies, classify as Combination and briefly justify.
+
+For tc_description: write a maximum of 10-12 words. The description MUST include the uncertainty type (Aleatoric / Epistemic / Ontological / Combination) followed by a concise statement of the limitation. Example format: "Epistemic: insufficient training data for rare pedestrian crossing poses".""",
 }
 
 TEMPLATE_TC_DEFAULT = """Triggering conditions may arise from:
