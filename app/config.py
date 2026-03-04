@@ -28,6 +28,7 @@ class Settings(BaseSettings):
 
     # AI
     ANTHROPIC_API_KEY: str = os.getenv("ANTHROPIC_API_KEY", "")
+    LHC_IMAGE_MODEL: str = os.getenv("LHC_IMAGE_MODEL", "claude-haiku-4-5-20250929")
 
     # Server
     PORT: int = int(os.getenv("PORT", "5004"))
@@ -59,10 +60,20 @@ class Settings(BaseSettings):
 
     @property
     def collaboration_backend_url(self) -> str:
+        """
+        Dynamically determine collaboration backend URL based on environment.
+        Mirrors the FMEDA/HAZOP pattern so local development uses the local
+        project-level backend on port 5002.
+        """
         env = self.RAILWAY_ENVIRONMENT or self.ENVIRONMENT
+        if env == "local":
+            return "http://127.0.0.1:5002"
+        if env == "preview":
+            return "https://slikworks-projectlevel-backend-preview.up.railway.app"
         if env == "production":
             return "https://slikworks-projectlevel-backend-production.up.railway.app"
-        return "https://slikworks-projectlevel-backend-preview.up.railway.app"
+        # Fallback to local for any unknown env
+        return "http://127.0.0.1:5002"
 
     class Config:
         env_file = ".env"

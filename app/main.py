@@ -20,6 +20,7 @@ from app.api.v1 import (
     uca,
     lhc,
     cause,
+    data,
 )
 
 
@@ -82,6 +83,7 @@ app.include_router(architecture.router, prefix="/api/v1/stpa", tags=["architectu
 app.include_router(uca.router, prefix="/api/v1/stpa", tags=["uca"])
 app.include_router(lhc.router, prefix="/api/v1/stpa", tags=["lhc"])
 app.include_router(cause.router, prefix="/api/v1/stpa", tags=["cause"])
+app.include_router(data.router, prefix="/api/v1/stpa", tags=["data"])
 
 
 @app.get("/health")

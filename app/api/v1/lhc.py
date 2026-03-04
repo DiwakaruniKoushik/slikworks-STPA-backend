@@ -1,18 +1,22 @@
 # app/api/v1/lhc.py
 
 """
-LHC (Losses, Hazards, Constraints) Excel Import endpoints.
-Handles bulk import of LHC data from Excel files.
+LHC (Losses, Hazards, Constraints) Import endpoints.
+Handles bulk import of LHC data from Excel files and images (AI vision).
 """
 
 from bson import ObjectId
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query
 from pydantic import BaseModel
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Literal
 from datetime import datetime, timezone
+from enum import Enum
+import base64
+import json
 import logging
 
 from app.auth import verify_supabase_token
+from app.config import settings
 from app.db import get_database
 from app.services.excel_service import ExcelService, LHCImportData, ExcelParseResult
 from app.utils.webhook_helper import trigger_stpa_update_webhook
@@ -56,6 +60,43 @@ class LHCImportResponse(BaseModel):
     hazards_skipped: int = 0
     constraints_skipped: int = 0
     guidewords_skipped: int = 0
+    errors: List[str] = []
+
+
+class LHCCategory(str, Enum):
+    losses = "losses"
+    hazards = "hazards"
+    constraints = "constraints"
+    guidewords = "guidewords"
+
+
+class LHCImageItem(BaseModel):
+    temp_id: str = ""
+    name: str
+    description: str = ""
+    is_duplicate: bool = False
+
+
+class LHCImagePreviewResponse(BaseModel):
+    category: str
+    items: List[LHCImageItem] = []
+    errors: List[str] = []
+
+
+class LHCImageImportItem(BaseModel):
+    name: str
+    description: str = ""
+
+
+class LHCImageImportRequest(BaseModel):
+    category: LHCCategory
+    items: List[LHCImageImportItem]
+
+
+class LHCImageImportResponse(BaseModel):
+    category: str
+    created: int = 0
+    skipped_duplicates: int = 0
     errors: List[str] = []
 
 
@@ -326,3 +367,274 @@ async def _import_items(db, analysis_id: str, user_email: str, collection: str,
 
         except Exception as e:
             results["errors"].append(f"Failed to import {item_type} '{item['name']}': {str(e)}")
+
+
+# ============================================================================
+# IMAGE (AI) IMPORT – HELPERS
+# ============================================================================
+
+ALLOWED_IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+
+LHC_IMAGE_PROMPTS: Dict[str, str] = {
+    "losses": (
+        "The image is a screenshot of a table (likely from a spreadsheet). "
+        "It contains rows describing **losses** in a Systems-Theoretic Process Analysis (STPA). "
+        "A loss is an undesired outcome or negative consequence at the system level "
+        "(e.g. 'Loss of human life', 'Equipment damage'). "
+        "Extract every non-header row. For each row return the loss name and, if present, its description. "
+        "Return ONLY a JSON array: [{\"name\": \"...\", \"description\": \"...\"}]. "
+        "If there is no description column, set description to an empty string. "
+        "Do not include any markdown, explanation, or extra text—just the raw JSON array."
+    ),
+    "hazards": (
+        "The image is a screenshot of a table (likely from a spreadsheet). "
+        "It contains rows describing **hazards** in a Systems-Theoretic Process Analysis (STPA). "
+        "A hazard is a system state or set of conditions that, together with a worst-case "
+        "environment, leads to a loss (e.g. 'Vehicle exceeds safe speed', 'Uncontrolled release of energy'). "
+        "Extract every non-header row. For each row return the hazard name and, if present, its description. "
+        "Return ONLY a JSON array: [{\"name\": \"...\", \"description\": \"...\"}]. "
+        "If there is no description column, set description to an empty string. "
+        "Do not include any markdown, explanation, or extra text—just the raw JSON array."
+    ),
+    "constraints": (
+        "The image is a screenshot of a table (likely from a spreadsheet). "
+        "It contains rows describing **safety constraints** in a Systems-Theoretic Process Analysis (STPA). "
+        "A safety constraint is a condition or requirement that must be satisfied to prevent a hazard "
+        "(e.g. 'Vehicle must maintain safe following distance'). "
+        "Extract every non-header row. For each row return the constraint name and, if present, its description. "
+        "Return ONLY a JSON array: [{\"name\": \"...\", \"description\": \"...\"}]. "
+        "If there is no description column, set description to an empty string. "
+        "Do not include any markdown, explanation, or extra text—just the raw JSON array."
+    ),
+    "guidewords": (
+        "The image is a screenshot of a table (likely from a spreadsheet). "
+        "It contains rows describing **guidewords** for a Systems-Theoretic Process Analysis (STPA). "
+        "A guideword is a keyword used to systematically explore unsafe control actions "
+        "(e.g. 'Not provided', 'Provided too early', 'Stopped too soon'). "
+        "Extract every non-header row. For each row return only the guideword name. "
+        "Return ONLY a JSON array: [{\"name\": \"...\", \"description\": \"\"}]. "
+        "Do not include any markdown, explanation, or extra text—just the raw JSON array."
+    ),
+}
+
+
+def _extract_lhc_from_image(
+    category: str, image_base64: str, media_type: str
+) -> List[Dict[str, str]]:
+    """Call Claude Haiku vision to extract LHC items from a table screenshot."""
+    import anthropic
+
+    if not settings.ANTHROPIC_API_KEY:
+        raise HTTPException(status_code=500, detail="Anthropic API key not configured")
+
+    client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
+    prompt_text = LHC_IMAGE_PROMPTS[category]
+
+    safe_media = media_type if media_type in ALLOWED_IMAGE_TYPES else "image/png"
+    logger.info(f"[LHC IMAGE] category={category}, model={settings.LHC_IMAGE_MODEL}, media_type={safe_media}")
+
+    try:
+        message = client.messages.create(
+            model=settings.LHC_IMAGE_MODEL,
+            max_tokens=4096,
+            messages=[{
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": safe_media,
+                            "data": image_base64,
+                        },
+                    },
+                    {"type": "text", "text": prompt_text},
+                ],
+            }],
+        )
+    except Exception as e:
+        logger.error(f"[LHC IMAGE] Anthropic API error: {e}")
+        raise HTTPException(status_code=500, detail=f"AI analysis failed: {str(e)}")
+
+    raw_text = message.content[0].text.strip()
+    if raw_text.startswith("```"):
+        raw_text = raw_text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+
+    try:
+        items = json.loads(raw_text)
+    except json.JSONDecodeError as e:
+        logger.error(f"[LHC IMAGE] Failed to parse AI response as JSON: {e}\nRaw: {raw_text[:500]}")
+        raise HTTPException(
+            status_code=500,
+            detail="AI returned invalid JSON. Please try again with a clearer image.",
+        )
+
+    if not isinstance(items, list):
+        raise HTTPException(status_code=500, detail="AI returned unexpected format.")
+
+    cleaned: List[Dict[str, str]] = []
+    for item in items:
+        name = str(item.get("name", "")).strip()
+        if not name:
+            continue
+        cleaned.append({
+            "name": name,
+            "description": str(item.get("description", "")).strip(),
+        })
+
+    logger.info(f"[LHC IMAGE] Extracted {len(cleaned)} {category} items")
+    return cleaned
+
+
+# ============================================================================
+# IMAGE (AI) IMPORT – ENDPOINTS
+# ============================================================================
+
+@router.post("/analyses/{analysis_id}/lhc/image/preview")
+async def preview_lhc_image_import(
+    analysis_id: str,
+    category: LHCCategory = Form(...),
+    file: UploadFile = File(...),
+    user: dict = Depends(verify_supabase_token),
+):
+    """
+    Upload an image of a table (e.g. Excel screenshot) and use Claude Haiku
+    to extract LHC items for preview before import.
+    """
+    content_type = file.content_type or ""
+    if content_type not in ALLOWED_IMAGE_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported image type '{content_type}'. Use PNG, JPEG, GIF, or WEBP.",
+        )
+
+    try:
+        image_bytes = await file.read()
+        if len(image_bytes) > 10 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="Image too large (max 10 MB).")
+
+        image_b64 = base64.b64encode(image_bytes).decode("utf-8")
+        extracted = _extract_lhc_from_image(category.value, image_b64, content_type)
+
+        if not extracted:
+            return LHCImagePreviewResponse(
+                category=category.value,
+                items=[],
+                errors=[f"No {category.value} could be detected in this image."],
+            )
+
+        db = await get_database()
+        existing_names = await _get_existing_names(db, analysis_id)
+        existing_set = {n.lower() for n in existing_names.get(category.value, [])}
+
+        items: List[LHCImageItem] = []
+        for idx, item in enumerate(extracted):
+            items.append(LHCImageItem(
+                temp_id=f"img-{idx + 1}",
+                name=item["name"],
+                description=item["description"],
+                is_duplicate=item["name"].lower() in existing_set,
+            ))
+
+        return LHCImagePreviewResponse(category=category.value, items=items)
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[LHC IMAGE PREVIEW] Error: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Image preview failed: {str(e)}")
+
+
+@router.post("/analyses/{analysis_id}/lhc/image/import")
+async def import_lhc_from_image(
+    analysis_id: str,
+    body: LHCImageImportRequest,
+    user: dict = Depends(verify_supabase_token),
+):
+    """
+    Import previously AI-extracted LHC items into the analysis.
+    Accepts a JSON body with category and list of {name, description} items.
+    """
+    category = body.category.value
+    items = body.items
+
+    if not items:
+        raise HTTPException(status_code=400, detail="No items provided")
+
+    CATEGORY_CONFIG: Dict[str, Dict[str, str]] = {
+        "losses": {"collection": "stpa_losses", "id_field": "loss_id", "prefix": "L"},
+        "hazards": {"collection": "stpa_hazards", "id_field": "hazard_id", "prefix": "H"},
+        "constraints": {"collection": "stpa_constraints", "id_field": "constraint_id", "prefix": "SC"},
+        "guidewords": {"collection": "stpa_guidewords", "id_field": "guideword_id", "prefix": "GW"},
+    }
+
+    cfg = CATEGORY_CONFIG[category]
+    db = await get_database()
+
+    try:
+        analysis = await db.stpa_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
+    if not analysis:
+        raise HTTPException(status_code=404, detail="STPA analysis not found")
+
+    user_email = user.get("email", "unknown")
+
+    existing_docs = await db[cfg["collection"]].find({"analysis_id": analysis_id}).to_list(None)
+    existing_names_lower = {doc["name"].lower() for doc in existing_docs}
+
+    created = 0
+    skipped = 0
+    errors: List[str] = []
+
+    for item in items:
+        name = item.name.strip()
+        if not name:
+            continue
+
+        if name.lower() in existing_names_lower:
+            skipped += 1
+            continue
+
+        try:
+            next_id = await _generate_next_id(
+                db, analysis_id, cfg["collection"], cfg["id_field"], cfg["prefix"]
+            )
+            doc: Dict[str, Any] = {
+                "analysis_id": analysis_id,
+                cfg["id_field"]: next_id,
+                "name": name,
+                "created_by": user_email,
+                "updated_by": user_email,
+                "created_at": datetime.now(timezone.utc),
+                "updated_at": datetime.now(timezone.utc),
+            }
+
+            if category != "guidewords":
+                doc["description"] = item.description.strip()
+
+            if category == "hazards":
+                doc["linked_loss_ids"] = []
+            elif category == "constraints":
+                doc["linked_hazard_ids"] = []
+
+            await db[cfg["collection"]].insert_one(doc)
+            existing_names_lower.add(name.lower())
+            created += 1
+        except Exception as e:
+            errors.append(f"Failed to create '{name}': {str(e)}")
+
+    if created > 0:
+        await trigger_stpa_update_webhook(
+            project_id=analysis["project_id"],
+            user_email=user_email,
+            update_type="lhc",
+            analysis_id=analysis_id,
+        )
+
+    return LHCImageImportResponse(
+        category=category,
+        created=created,
+        skipped_duplicates=skipped,
+        errors=errors,
+    )

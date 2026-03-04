@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from app.auth import verify_supabase_token
 from app.db import get_database
+from app.utils.webhook_helper import trigger_stpa_update_webhook
 
 router = APIRouter()
 
@@ -90,6 +91,14 @@ async def create_guideword(
 
     result = await db.stpa_guidewords.insert_one(doc)
 
+    # Guidewords are part of the LHC “universe” for collaboration purposes
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="lhc",
+        analysis_id=analysis_id,
+    )
+
     return {
         "guideword": {
             "id": str(result.inserted_id),
@@ -120,7 +129,8 @@ async def update_guideword(
     if not analysis:
         raise HTTPException(status_code=404, detail="STPA analysis not found")
 
-    updates = {"updated_by": user["email"], "updated_at": datetime.now(timezone.utc)}
+    now = datetime.now(timezone.utc)
+    updates = {"updated_by": user["email"], "updated_at": now}
     if data.name is not None:
         updates["name"] = data.name
 
@@ -132,6 +142,13 @@ async def update_guideword(
 
     if not result:
         raise HTTPException(status_code=404, detail="Guideword not found")
+
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="lhc",
+        analysis_id=analysis_id,
+    )
 
     return {
         "guideword": {
@@ -168,5 +185,12 @@ async def delete_guideword(
 
     if result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Guideword not found")
+
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="lhc",
+        analysis_id=analysis_id,
+    )
 
     return {"message": "Guideword deleted", "guideword_id": guideword_id}

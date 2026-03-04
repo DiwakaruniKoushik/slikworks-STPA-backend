@@ -116,9 +116,19 @@ async def create_analysis(
 
     result = await db.stpa_analyses.insert_one(doc)
 
+    analysis_id = str(result.inserted_id)
+
+    # Broadcast creation so other sessions see the new analysis in the list page
+    await trigger_stpa_update_webhook(
+        project_id=project_id,
+        user_email=user["email"],
+        update_type="general",
+        analysis_id=analysis_id,
+    )
+
     return {
         "analysis": {
-            "id": str(result.inserted_id),
+            "id": analysis_id,
             "project_id": project_id,
             "name": data.name,
             "template_type": data.template_type,
