@@ -28,7 +28,7 @@ class Settings(BaseSettings):
 
     # AI
     ANTHROPIC_API_KEY: str = os.getenv("ANTHROPIC_API_KEY", "")
-    LHC_IMAGE_MODEL: str = os.getenv("LHC_IMAGE_MODEL", "claude-haiku-4-5-20250929")
+    LHC_IMAGE_MODEL: str = os.getenv("LHC_IMAGE_MODEL", "claude-haiku-4-5-20251001")
 
     # Server
     PORT: int = int(os.getenv("PORT", "5004"))
