@@ -310,13 +310,12 @@ async def update_stpa_data(
     if total_updates == 0:
         return {"message": "No updates to apply", "updated_count": 0}
 
-    for ut in update_types:
-        await trigger_stpa_update_webhook(
-            project_id=analysis["project_id"],
-            user_email=user["email"],
-            update_type=ut,
-            analysis_id=analysis_id,
-        )
+    await trigger_stpa_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="general",
+        analysis_id=analysis_id,
+    )
 
     logger.info(
         f"Unified update for STPA {analysis_id}: "
