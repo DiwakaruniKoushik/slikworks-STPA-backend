@@ -7,14 +7,16 @@ Supports multiple analyses per project.
 
 import asyncio
 from datetime import datetime, timezone
+from typing import Dict, Any, List, Optional
+
+from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from typing import Optional
 
 from app.auth import verify_supabase_token
 from app.db import get_database
 from app.utils.webhook_helper import trigger_stpa_update_webhook
-from bson import ObjectId
+from app.api.v1.uca import _get_effective_guidewords, _make_uca_id, GUIDEWORDS
 
 router = APIRouter()
 
@@ -344,31 +346,55 @@ async def get_analysis_snapshot(
         for c in controllers_docs
     ]
 
-    # ── shape UCA rows ──────────────────────────────────────────────────────
+    # ── shape UCA rows (rebuild full matrix like getUcaMatrix) ─────────────
     has_controllers = len(controllers_docs) > 0
-    uca_rows = [
-        {
-            "uca_id": d["uca_id"],
-            "controller_id": d.get("controller_id", ""),
-            "controller_name": d.get("controller_name", ""),
-            "action_id": d.get("action_id", ""),
-            "action_name": d.get("action_name", ""),
-            "guideword": d.get("guideword", ""),
-            "context": d.get("context", ""),
-            "generated_uca_id": d.get("generated_uca_id", ""),
-            "generated_uca": d.get("generated_uca", ""),
-            "mapped_hazard_id": d.get("mapped_hazard_id", ""),
-            "mapped_hazard_name": d.get("mapped_hazard_name", ""),
-            "comments": d.get("comments", []),
+    effective_guidewords = await _get_effective_guidewords(db, analysis_id)
+
+    persisted_map: Dict[str, Dict[str, Any]] = {}
+    for doc in uca_rows_docs:
+        persisted_map[doc["uca_id"]] = {
+            "context": doc.get("context", ""),
+            "generated_uca_id": doc.get("generated_uca_id", ""),
+            "generated_uca": doc.get("generated_uca", ""),
+            "mapped_hazard_id": doc.get("mapped_hazard_id", ""),
+            "mapped_hazard_name": doc.get("mapped_hazard_name", ""),
+            "comments": doc.get("comments", []),
         }
-        for d in uca_rows_docs
-    ]
+
+    uca_rows: List[Dict[str, Any]] = []
+    if has_diagram and has_controllers:
+        for ctrl in controllers_docs:
+            for action in ctrl.get("control_actions", []):
+                for gw in effective_guidewords:
+                    uca_id = _make_uca_id(
+                        ctrl["controller_id"], action["action_id"], gw
+                    )
+                    saved = persisted_map.get(uca_id, {})
+                    uca_rows.append({
+                        "uca_id": uca_id,
+                        "controller_id": ctrl["controller_id"],
+                        "controller_name": ctrl["name"],
+                        "action_id": action["action_id"],
+                        "action_name": action["name"],
+                        "guideword": gw,
+                        "context": saved.get("context", ""),
+                        "generated_uca_id": saved.get("generated_uca_id", ""),
+                        "generated_uca": saved.get("generated_uca", ""),
+                        "mapped_hazard_id": saved.get("mapped_hazard_id", ""),
+                        "mapped_hazard_name": saved.get("mapped_hazard_name", ""),
+                        "comments": saved.get("comments", []),
+                    })
 
     # ── shape cause rows ────────────────────────────────────────────────────
     cause_rows = [
         {
             "tc_id": d["tc_id"],
             "generated_uca_id": d.get("generated_uca_id", ""),
+            "uca_description": d.get("uca_description", ""),
+            "context": d.get("context", ""),
+            "hazard_id": d.get("hazard_id", ""),
+            "hazard_name": d.get("hazard_name", ""),
+            "controller_name": d.get("controller_name", ""),
             "tc_description": d.get("tc_description", ""),
             "recommended_actions": d.get("recommended_actions", ""),
             "severity_level": d.get("severity_level", ""),
