@@ -71,7 +71,7 @@ class Settings(BaseSettings):
         if env == "preview":
             return "https://slikworks-projectlevel-backend-preview.up.railway.app"
         if env == "production":
-            return "https://dynamic-learning-production-26ca.up.railway.app""
+            return "https://dynamic-learning-production-26ca.up.railway.app"
         # Fallback to local for any unknown env
         return "http://127.0.0.1:5002"
 
