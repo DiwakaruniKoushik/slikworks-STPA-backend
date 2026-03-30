@@ -53,6 +53,23 @@ LIKELIHOOD_SCORE_MAP: Dict[str, int] = {
 CONCURRENCY_LIMIT = 4
 MAX_RETRIES = 3
 
+# AI/ML failure taxonomy — 13 items across 3 groups
+AI_ML_TAXONOMY = [
+    {"group": "Pretraining data", "limitation_type": "Noise in training data"},
+    {"group": "Pretraining data", "limitation_type": "Training Data Format Inconsistency"},
+    {"group": "Pretraining data", "limitation_type": "Raw data volume"},
+    {"group": "Pretraining data", "limitation_type": "Labeled data error"},
+    {"group": "Pretraining data", "limitation_type": "Pre-training processing algorithms"},
+    {"group": "Training data", "limitation_type": "Overtraining (Overfitting)"},
+    {"group": "Training data", "limitation_type": "Undertraining (Underfitting)"},
+    {"group": "Training data", "limitation_type": "Distribution Shift"},
+    {"group": "Training data", "limitation_type": "Scalable Oversight"},
+    {"group": "AI/ML model", "limitation_type": "False Positive"},
+    {"group": "AI/ML model", "limitation_type": "False Negative"},
+    {"group": "AI/ML model", "limitation_type": "Bias"},
+    {"group": "AI/ML model", "limitation_type": "Variance"},
+]
+
 # ============================================================================
 # MODELS
 # ============================================================================
@@ -66,6 +83,8 @@ class CauseRowUpdateRequest(BaseModel):
     likelihood_rationale: Optional[str] = None
     tc_description: Optional[str] = None
     comments: Optional[List[Dict[str, Any]]] = None
+    ai_ml_group: Optional[str] = None
+    ai_ml_limitation_type: Optional[str] = None
 
 
 class CauseRowCreateRequest(BaseModel):
@@ -76,12 +95,17 @@ class CauseRowCreateRequest(BaseModel):
     likelihood_level: Optional[str] = ""
     likelihood_rationale: Optional[str] = ""
     recommended_actions: Optional[str] = ""
+    ai_ml_group: Optional[str] = ""
+    ai_ml_limitation_type: Optional[str] = ""
 
 
 class AdditionalCauseAnalyzeRequest(BaseModel):
     generated_uca_id: str
     count: int  # 1..4
     description: Optional[str] = ""
+    # AI/ML taxonomy fields — when set, generate TCs for a specific group/limitation
+    ai_ml_group: Optional[str] = ""
+    ai_ml_limitation_type: Optional[str] = ""
 
 
 # ============================================================================
@@ -227,22 +251,6 @@ TEMPLATE_TC_INSTRUCTIONS = {
 1. Environmental or scene characteristics (weather, lighting, occlusion, road geometry)
 2. ODD boundary proximity or exceedance (speed limits, geographic/environmental edge cases)
 3. Reasonably foreseeable misuse by drivers or operators""",
-    "ai_ml": """Identify credible performance limitations within the following three subsystems that could contribute to the specified Unsafe Control Action and resulting Hazard in the given operational context:
-- Training Data
-- ML Model (Inference Behavior)
-- Post-Processing Logic
-
-Focus only on performance limitations (exclude hardware faults or random failures).
-Do not assume a specific ML architecture unless explicitly implied by the component.
-Only include limitations that are technically plausible within the provided context.
-
-For each limitation, classify the type of uncertainty using the following definitions:
-- Aleatoric: The limitation is due to environmental variability, sensor noise, or inherent randomness that cannot be eliminated.
-- Epistemic: The limitation is due to lack of knowledge, insufficient or biased training data, incomplete modeling, or generalization gaps.
-- Ontological: The limitation arises from ambiguity in category definitions or unclear class boundaries.
-- If more than one applies, classify as Combination and briefly justify.
-
-For tc_description: write a maximum of 10-12 words. The description MUST include the uncertainty type (Aleatoric / Epistemic / Ontological / Combination) followed by a concise statement of the limitation. Example format: "Epistemic: insufficient training data for rare pedestrian crossing poses".""",
 }
 
 TEMPLATE_TC_DEFAULT = """Triggering conditions may arise from:
@@ -312,6 +320,122 @@ Return JSON in this exact format:
 }}"""
 
 
+def _build_ai_ml_tc_prompt(uca_data: Dict) -> str:
+    """
+    Build the AI/ML taxonomy-based prompt.
+    Claude evaluates all 13 taxonomy items and generates 0–2 TCs per item.
+    """
+    levels_str = ", ".join(LIKELIHOOD_LEVELS)
+    taxonomy_json = json.dumps(AI_ML_TAXONOMY, indent=2)
+
+    return f"""You are a senior safety engineer performing STPA causal analysis for an AI/ML system.
+
+Analyze the following Unsafe Control Action (UCA) against each item in the AI/ML failure taxonomy below.
+For EACH of the 13 taxonomy items, determine whether that specific limitation/insufficiency could be a triggering condition for this UCA.
+Generate 0, 1, or 2 triggering conditions per taxonomy item (0 if not applicable, maximum 2 if relevant).
+
+UCA ID: {uca_data["generated_uca_id"]}
+UCA Description: {uca_data["generated_uca"]}
+Context: {uca_data["context"]}
+Associated Hazard: {uca_data["hazard_name"]}
+
+AI/ML Failure Taxonomy (you MUST use exactly these group and limitation_type values):
+{taxonomy_json}
+
+Available likelihood levels (you MUST pick exactly one for each triggering condition): {levels_str}
+
+Rules:
+- Return ONLY valid JSON. No markdown, no explanation text.
+- Your output MUST contain exactly 13 entries in taxonomy_analysis — one per taxonomy item, in the same order.
+- For items where the limitation is not applicable, return an empty triggering_conditions array.
+- tc_description: max 12 words, concise statement of why the UCA could occur due to this limitation.
+
+Return JSON in this exact format:
+{{
+  "uca_id": "{uca_data["generated_uca_id"]}",
+  "taxonomy_analysis": [
+    {{
+      "group": "<group from taxonomy>",
+      "limitation_type": "<limitation_type from taxonomy>",
+      "triggering_conditions": [
+        {{
+          "tc_description": "<max 12 words>",
+          "likelihood_level": "<one of: {levels_str}>",
+          "likelihood_rationale": "<one sentence>"
+        }}
+      ]
+    }}
+  ]
+}}"""
+
+
+def _build_ai_ml_additional_tc_prompt(
+    uca_data: Dict,
+    group: str,
+    limitation_type: str,
+    count: int,
+    existing_tcs: Optional[List[Dict]] = None,
+    user_hint: str = "",
+) -> str:
+    """
+    Focused prompt for AI/ML additional TCs targeting a specific taxonomy item.
+    """
+    levels_str = ", ".join(LIKELIHOOD_LEVELS)
+    count_str = f"exactly {count}"
+
+    existing_section = ""
+    if existing_tcs:
+        descs = json.dumps(
+            [{"tc_description": tc.get("tc_description", "")} for tc in existing_tcs],
+            indent=2,
+        )
+        existing_section = f"""
+The following triggering conditions have ALREADY been generated for this UCA and taxonomy item.
+You MUST NOT repeat or rephrase any of them. Generate only NEW and DIFFERENT conditions.
+Existing triggering conditions:
+{descs}
+"""
+
+    hint_section = ""
+    if user_hint:
+        hint_section = f"""
+The user has provided additional context to guide your analysis:
+"{user_hint}"
+Focus your new triggering conditions in the direction indicated by this hint.
+"""
+
+    return f"""You are a senior safety engineer performing STPA causal analysis for an AI/ML system.
+
+Analyze the following Unsafe Control Action (UCA) specifically through the lens of this AI/ML failure taxonomy item:
+
+  Group: {group}
+  Limitation / Insufficiency: {limitation_type}
+
+Generate {count_str} triggering condition(s) that describe how this specific limitation could contribute to the UCA.
+{existing_section}{hint_section}
+UCA ID: {uca_data["generated_uca_id"]}
+UCA Description: {uca_data["generated_uca"]}
+Context: {uca_data["context"]}
+Associated Hazard: {uca_data["hazard_name"]}
+
+Available likelihood levels (you MUST pick exactly one for each): {levels_str}
+
+Rules:
+- Return ONLY valid JSON. No markdown, no explanation text.
+- tc_description: max 12 words, must directly reference the limitation above.
+
+Return JSON in this exact format:
+{{
+  "triggering_conditions": [
+    {{
+      "tc_description": "<max 12 words>",
+      "likelihood_level": "<one of: {levels_str}>",
+      "likelihood_rationale": "<one sentence>"
+    }}
+  ]
+}}"""
+
+
 # ============================================================================
 # GET  –  fetch cause rows
 # ============================================================================
@@ -351,6 +475,8 @@ async def get_cause_rows(
             "risk_band": doc.get("risk_band", ""),
             "recommended_actions": doc.get("recommended_actions", ""),
             "comments": doc.get("comments", []),
+            "ai_ml_group": doc.get("ai_ml_group", ""),
+            "ai_ml_limitation_type": doc.get("ai_ml_limitation_type", ""),
         })
 
     return {"rows": rows, "total": len(rows)}
@@ -513,11 +639,15 @@ async def analyze_cause(
     semaphore = asyncio.Semaphore(CONCURRENCY_LIMIT)
 
     template_type = analysis.get("template_type", "sotif")
+    is_ai_ml = template_type in ("ai_ml", "ai-ml")
 
     async def _analyze_one_uca(uca_entry: Dict) -> Optional[Dict]:
         async with semaphore:
             print(f"[CAUSE][UCA] start generated_uca_id={uca_entry['generated_uca_id']}")
-            prompt = _build_tc_prompt(uca_entry, template_type=template_type)
+            if is_ai_ml:
+                prompt = _build_ai_ml_tc_prompt(uca_entry)
+            else:
+                prompt = _build_tc_prompt(uca_entry, template_type=template_type)
             result = await _call_claude_with_retry(client, prompt)
             if result is None:
                 print(f"[CAUSE][UCA] failed generated_uca_id={uca_entry['generated_uca_id']}")
@@ -572,29 +702,55 @@ async def analyze_cause(
             )
             continue
 
-        tcs = []
-        if isinstance(tc_result, dict):
-            tcs = tc_result.get("triggering_conditions", [])
-        if not isinstance(tcs, list) or len(tcs) == 0:
-            skipped_ucas.append(uca_entry["generated_uca_id"])
-            print(
-                f"[CAUSE][UCA] skipped generated_uca_id={uca_entry['generated_uca_id']} reason=no_triggering_conditions"
-            )
-            continue
-        print(
-            f"[CAUSE][UCA] generated_uca_id={uca_entry['generated_uca_id']} triggering_conditions_count={len(tcs)}"
-        )
-
         hazard_id = uca_entry["hazard_id"]
         sev_data = severity_map.get(hazard_id, {})
         severity_level = sev_data.get("severity_level", "")
         severity_rationale = sev_data.get("severity_rationale", "")
 
-        for tc in tcs:
-            if not isinstance(tc, dict):
-                continue
+        # Build a flat list of (tc_dict, ai_ml_group, ai_ml_limitation_type)
+        flat_tcs: List[tuple] = []
 
-            tc_seq = tc.get("tc_id", "TC-01")
+        if is_ai_ml and isinstance(tc_result, dict):
+            taxonomy_analysis = tc_result.get("taxonomy_analysis", [])
+            for tax_item in taxonomy_analysis:
+                if not isinstance(tax_item, dict):
+                    continue
+                group = tax_item.get("group", "")
+                limitation_type = tax_item.get("limitation_type", "")
+                item_tcs = tax_item.get("triggering_conditions", [])
+                if not isinstance(item_tcs, list):
+                    continue
+                # Cap at 2 per taxonomy item
+                for tc in item_tcs[:2]:
+                    if isinstance(tc, dict):
+                        flat_tcs.append((tc, group, limitation_type))
+        else:
+            tcs = []
+            if isinstance(tc_result, dict):
+                tcs = tc_result.get("triggering_conditions", [])
+            if not isinstance(tcs, list) or len(tcs) == 0:
+                skipped_ucas.append(uca_entry["generated_uca_id"])
+                print(
+                    f"[CAUSE][UCA] skipped generated_uca_id={uca_entry['generated_uca_id']} reason=no_triggering_conditions"
+                )
+                continue
+            for tc in tcs:
+                if isinstance(tc, dict):
+                    flat_tcs.append((tc, "", ""))
+
+        if not flat_tcs:
+            skipped_ucas.append(uca_entry["generated_uca_id"])
+            print(
+                f"[CAUSE][UCA] skipped generated_uca_id={uca_entry['generated_uca_id']} reason=no_triggering_conditions"
+            )
+            continue
+
+        print(
+            f"[CAUSE][UCA] generated_uca_id={uca_entry['generated_uca_id']} triggering_conditions_count={len(flat_tcs)}"
+        )
+
+        for idx, (tc, ai_ml_group, ai_ml_limitation_type) in enumerate(flat_tcs):
+            tc_seq = tc.get("tc_id") or f"TC-{str(idx + 1).zfill(2)}"
             tc_id = f"{uca_entry['generated_uca_id']}__{tc_seq}"
 
             likelihood_level = _to_slug(tc.get("likelihood_level", ""))
@@ -622,6 +778,8 @@ async def analyze_cause(
                 "risk_band": risk_band,
                 "recommended_actions": "",
                 "comments": [],
+                "ai_ml_group": ai_ml_group,
+                "ai_ml_limitation_type": ai_ml_limitation_type,
                 "created_by": user["email"],
                 "created_at": now,
                 "updated_at": now,
@@ -653,6 +811,8 @@ async def analyze_cause(
                 "risk_band": risk_band,
                 "recommended_actions": "",
                 "comments": [],
+                "ai_ml_group": ai_ml_group,
+                "ai_ml_limitation_type": ai_ml_limitation_type,
             })
 
     print(
@@ -764,18 +924,39 @@ async def analyze_additional_cause(
         "hazard_id": uca_row.get("mapped_hazard_id", ""),
     }
 
-    existing_tc_summaries = [
-        {"tc_id": r.get("tc_id", ""), "tc_description": r.get("tc_description", "")}
-        for r in existing_rows
-    ]
+    is_ai_ml_additional = template_type in ("ai_ml", "ai-ml") and bool(data.ai_ml_group and data.ai_ml_limitation_type)
 
-    prompt = _build_tc_prompt(
-        uca_data,
-        template_type=template_type,
-        requested_count=data.count,
-        user_hint=data.description or "",
-        existing_tcs=existing_tc_summaries,
-    )
+    # For AI/ML focused additional analysis, only pass existing TCs for the same taxonomy item
+    if is_ai_ml_additional:
+        existing_tc_summaries = [
+            {"tc_description": r.get("tc_description", "")}
+            for r in existing_rows
+            if r.get("ai_ml_group") == data.ai_ml_group
+            and r.get("ai_ml_limitation_type") == data.ai_ml_limitation_type
+        ]
+    else:
+        existing_tc_summaries = [
+            {"tc_id": r.get("tc_id", ""), "tc_description": r.get("tc_description", "")}
+            for r in existing_rows
+        ]
+
+    if is_ai_ml_additional:
+        prompt = _build_ai_ml_additional_tc_prompt(
+            uca_data,
+            group=data.ai_ml_group,
+            limitation_type=data.ai_ml_limitation_type,
+            count=data.count,
+            existing_tcs=existing_tc_summaries or None,
+            user_hint=data.description or "",
+        )
+    else:
+        prompt = _build_tc_prompt(
+            uca_data,
+            template_type=template_type,
+            requested_count=data.count,
+            user_hint=data.description or "",
+            existing_tcs=existing_tc_summaries,
+        )
 
     client = anthropic.AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
     tc_result = await _call_claude_with_retry(client, prompt)
@@ -829,6 +1010,8 @@ async def analyze_additional_cause(
             "risk_band": risk_band,
             "recommended_actions": "",
             "comments": [],
+            "ai_ml_group": data.ai_ml_group if is_ai_ml_additional else tc.get("ai_ml_group", ""),
+            "ai_ml_limitation_type": data.ai_ml_limitation_type if is_ai_ml_additional else tc.get("ai_ml_limitation_type", ""),
             "created_by": user["email"],
             "created_at": now,
             "updated_at": now,
@@ -857,6 +1040,8 @@ async def analyze_additional_cause(
             "risk_band": risk_band,
             "recommended_actions": "",
             "comments": [],
+            "ai_ml_group": data.ai_ml_group if is_ai_ml_additional else tc.get("ai_ml_group", ""),
+            "ai_ml_limitation_type": data.ai_ml_limitation_type if is_ai_ml_additional else tc.get("ai_ml_limitation_type", ""),
         })
 
     await trigger_stpa_update_webhook(
@@ -943,6 +1128,8 @@ async def create_cause_row(
         "risk_band": risk_band,
         "recommended_actions": data.recommended_actions or "",
         "comments": [],
+        "ai_ml_group": data.ai_ml_group or "",
+        "ai_ml_limitation_type": data.ai_ml_limitation_type or "",
         "created_by": user["email"],
         "created_at": now,
         "updated_at": now,
@@ -1002,6 +1189,10 @@ async def update_cause_row(
         set_fields["tc_description"] = data.tc_description
     if data.comments is not None:
         set_fields["comments"] = data.comments
+    if data.ai_ml_group is not None:
+        set_fields["ai_ml_group"] = data.ai_ml_group
+    if data.ai_ml_limitation_type is not None:
+        set_fields["ai_ml_limitation_type"] = data.ai_ml_limitation_type
 
     sev = data.severity_level or None
     lik = data.likelihood_level or None
